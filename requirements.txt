@@ -1,0 +1,10 @@
+# 文析 · 本地知识助理 运行时依赖（Python 3.10+）
+PySide6>=6.6
+pypdf>=4.0
+pywin32>=306; platform_system == "Windows"
+
+# 说明：
+# * Word / PPT / Excel / CSV / HTML / 文本 / JSON / 网页正文均由标准库解析，
+#   不依赖 pandas、openpyxl、python-docx 或 python-pptx。
+# * 检索为纯 Python 的 BM25 + 字符 n-gram TF-IDF，不需要 PyTorch / Chroma / LangChain。
+# * 旧的 LangChain 示例脚本仍保留在项目中，其依赖见 requirements-legacy.txt。
