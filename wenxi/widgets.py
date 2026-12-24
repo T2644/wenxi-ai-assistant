@@ -287,26 +287,58 @@ class SourceChip(QPushButton):
 
 
 class ElidedLabel(QLabel):
+    """单行省略标签。
+
+    resizeEvent 中会把显示的文本改成省略后的短文本。QLabel 的 sizeHint /
+    minimumSizeHint 默认又取决于当前文本，于是“布局变窄 -> 文本变短 ->
+    sizeHint 变小 -> 布局再次变窄”会在 QScrollArea 中被同步触发放大，
+    极端情况下递归上千层并栈溢出（0xC00000FD）。这里让尺寸提示只取决于
+    完整文本，与当前省略状态无关，并在刷新时防止重入。
+    """
+
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
         self._full_text = text
+        self._eliding = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
         self.setText(text)
         self.setToolTip(text)
 
+    def sizeHint(self) -> QSize:  # noqa: N802
+        metrics = QFontMetrics(self.font())
+        # 宽度只作为首选宽度，不随省略结果变化；上限避免长文件名把侧栏撑宽。
+        width = min(max(0, metrics.horizontalAdvance(self._full_text)), 200)
+        return QSize(width, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        # 最小宽度恒为 0，省略后的文本不能反向影响布局的最小宽度。
+        return QSize(0, super().minimumSizeHint().height())
+
     def set_full_text(self, text: str) -> None:
+        if text == self._full_text:
+            return
         self._full_text = text
         self.setToolTip(text)
         self._refresh()
 
     def _refresh(self) -> None:
-        metrics = QFontMetrics(self.font())
-        width = max(10, self.width())
-        self.setText(metrics.elidedText(self._full_text, Qt.TextElideMode.ElideRight, width))
+        if self._eliding:
+            return
+        self._eliding = True
+        try:
+            metrics = QFontMetrics(self.font())
+            width = max(10, self.width())
+            elided = metrics.elidedText(self._full_text, Qt.TextElideMode.ElideRight, width)
+            if elided != self.text():
+                self.setText(elided)
+        finally:
+            self._eliding = False
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._refresh()
+        if event.size().width() != event.oldSize().width():
+            self._refresh()
 
 
 class UserMessage(QWidget):

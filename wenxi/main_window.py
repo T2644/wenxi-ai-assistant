@@ -1154,6 +1154,8 @@ class MainWindow(QMainWindow):
             self._show_toast("正在导入资料，请稍候。", "info")
             event.ignore()
             return
+        # 本次拖放没有开始导入时，不要沿用上一次的附件标记。
+        self._attach_import_results = False
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
         if not paths:
             event.ignore()
@@ -1173,6 +1175,9 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
             return
         self._remember_import_dir(files[0].parent)
+        # 直接拖入的文件加入知识库后，自动作为本次提问的资料范围；
+        # 拖入文件夹仍保持“仅导入知识库”，避免整批资料占满附件。
+        self._attach_import_results = all(Path(path).is_file() for path in paths)
         event.acceptProposedAction()
         self._start_import([ImportRequest("file", str(path)) for path in files])
 

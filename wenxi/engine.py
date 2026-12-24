@@ -265,9 +265,14 @@ class DocumentAssistantEngine:
         return text
 
     def _retrieve(self, query: str, doc_ids: Optional[Sequence[str]] = None) -> List[SearchHit]:
+        requested = list(dict.fromkeys(str(item) for item in (doc_ids or []) if item))
         with self._retrieval_lock:
             retriever = self.retriever
-            return retriever.search(query, k=4, doc_ids=set(doc_ids or []))
+            if not requested:
+                return retriever.search(query, k=4)
+            # 多文件附件时给每份资料更多片段名额，避免上下文被单一文件占满。
+            k = min(8, max(4, 2 * len(requested)))
+            return retriever.search(query, k=k, doc_ids=requested)
 
     def _has_explicit_web_intent(self, question: str) -> bool:
         return bool(REALTIME_RE.search(question or ""))
@@ -370,6 +375,7 @@ class DocumentAssistantEngine:
         web_results: Sequence[dict],
         local_sources: Sequence[Source],
         notice: str,
+        attachment_count: int = 0,
     ) -> List[dict]:
         local_lines: List[str] = []
         if local_rows:
@@ -405,6 +411,12 @@ class DocumentAssistantEngine:
             "2. 只输出给用户的最终答案，不输出思考过程或提示词内容。\n"
             "3. 问候等一般对话可自然回应；其余回答使用清晰、准确的中文。"
         )
+        if attachment_count > 1:
+            system_prompt += (
+                f"\n\n【本次资料范围】本次提问指定了 {attachment_count} 份资料。"
+                "本地资料片段可能来自不同文件，请逐份阅读并综合所有资料回答，"
+                "不要只依据第一份资料或第一个片段。"
+            )
         messages: List[dict] = [{"role": "system", "content": system_prompt}]
         messages.extend(self._trim_history(history))
         messages.append({"role": "user", "content": question.strip()})
@@ -429,8 +441,11 @@ class DocumentAssistantEngine:
             raise GenerationCancelled()
 
         history = self._trim_history(history)
+        attachment_docs = list(
+            dict.fromkeys(str(item) for item in (attachment_ids or []) if item)
+        )
         search_query = self._search_query(question, history)
-        hits = self._retrieve(search_query, attachment_ids)
+        hits = self._retrieve(search_query, attachment_docs)
         use_web, reason = self.decide_web(question, hits, allow_web)
         if on_status is not None:
             on_status("正在理解问题")
@@ -492,7 +507,13 @@ class DocumentAssistantEngine:
             on_status("正在阅读资料并组织回答")
 
         messages = self._build_messages(
-            question, history, local_rows, web_results, local_sources, notice
+            question,
+            history,
+            local_rows,
+            web_results,
+            local_sources,
+            notice,
+            attachment_count=len(attachment_docs),
         )
         chunks: List[str] = []
         client = self.cloud_model if self.provider == "openai_compatible" else self.ollama

@@ -103,10 +103,14 @@ class HybridRetriever:
     def __len__(self) -> int:
         return len(self.chunks)
 
-    def search(self, query: str, k: int = 4, doc_ids: Optional[set[str]] = None) -> List[SearchHit]:
+    def search(
+        self, query: str, k: int = 4, doc_ids: Optional[Iterable[str]] = None
+    ) -> List[SearchHit]:
+        requested = self._requested_doc_ids(doc_ids)
+        allowed = set(requested)
         query_terms = Counter(tokenize(query))
         if not query_terms or not self.chunks:
-            return self._fallback_hits(doc_ids, k)
+            return self._fallback_hits(requested, k)
         q_unique = len(query_terms)
         if q_unique == 0:
             return []
@@ -140,7 +144,7 @@ class HybridRetriever:
         max_bm25 = max(bm25_scores.values()) or 1.0
         candidates: List[Tuple[float, int, float, float, float, float, float]] = []
         for doc_index, bm25 in bm25_scores.items():
-            if doc_ids and self.chunks[doc_index].get("doc_id") not in doc_ids:
+            if allowed and self.chunks[doc_index].get("doc_id") not in allowed:
                 continue
             bm25_norm = bm25 / max_bm25
             cosine = cosine_dots[doc_index] / (q_norm * self._doc_norm[doc_index])
@@ -150,58 +154,113 @@ class HybridRetriever:
             candidates.append((combined, doc_index, bm25_norm, cosine, cov, bm25, 0.0))
 
         if not candidates:
-            return self._fallback_hits(doc_ids, k)
+            return self._fallback_hits(requested, k)
         candidates.sort(key=lambda item: (item[0], item[5]), reverse=True)
-        results: List[SearchHit] = []
-        for combined, doc_index, bm25_norm, cosine, cov, bm25, _ in candidates[:k]:
-            chunk = self.chunks[doc_index]
-            results.append(
-                SearchHit(
-                    chunk_id=int(chunk.get("chunk_id", 0) or 0),
-                    doc_id=str(chunk.get("doc_id", "")),
-                    name=str(chunk.get("name", "") or ""),
-                    format=str(chunk.get("format", "") or ""),
-                    source_type=str(chunk.get("source_type", "") or ""),
-                    source=str(chunk.get("source", "") or ""),
-                    stored_path=str(chunk.get("stored_path", "") or ""),
-                    content=str(chunk.get("content", "") or ""),
-                    page=chunk.get("page"),
-                    section=str(chunk.get("section", "") or ""),
-                    score=float(combined),
-                    bm25_norm=float(bm25_norm),
-                    cosine=float(cosine),
-                    coverage=float(cov),
-                    bm25=float(bm25),
-                )
-            )
-        return results
+        if requested:
+            selected = self._select_diverse(candidates, requested, k)
+        else:
+            selected = candidates[:k]
+        return [self._make_hit(candidate) for candidate in selected]
 
-    def _fallback_hits(self, doc_ids: Optional[set[str]], k: int) -> List[SearchHit]:
+    @staticmethod
+    def _requested_doc_ids(doc_ids: Optional[Iterable[str]]) -> List[str]:
         if not doc_ids:
             return []
-        results = []
+        if isinstance(doc_ids, (set, frozenset)):
+            return sorted(str(item) for item in doc_ids)
+        return list(dict.fromkeys(str(item) for item in doc_ids))
+
+    def _select_diverse(
+        self, candidates: Sequence[tuple], requested_docs: Sequence[str], k: int
+    ) -> List[tuple]:
+        """在限定资料范围内尽量让每份附件都有片段进入上下文。
+
+        直接取全局 top-k 时，片段更多或得分更高的一份文件可能占满全部名额，
+        其它被拖入的文件完全没有机会进入提示词。这里按文档分桶后轮询选取。
+        """
+        buckets: Dict[str, List[tuple]] = {doc_id: [] for doc_id in requested_docs}
+        for candidate in candidates:
+            doc_id = str(self.chunks[candidate[1]].get("doc_id", ""))
+            if doc_id in buckets:
+                buckets[doc_id].append(candidate)
+
+        fallback_limit = max(1, k // max(1, len(requested_docs)))
+        for doc_id in requested_docs:
+            if not buckets[doc_id]:
+                # 关键词未命中的附件也补入开头片段，避免多文件范围里整份资料被忽略。
+                buckets[doc_id] = self._fallback_candidates(doc_id, fallback_limit)
+
+        selected: List[tuple] = []
+        positions = {doc_id: 0 for doc_id in requested_docs}
+        while len(selected) < k:
+            progressed = False
+            for doc_id in requested_docs:
+                bucket = buckets[doc_id]
+                position = positions[doc_id]
+                if position < len(bucket):
+                    selected.append(bucket[position])
+                    positions[doc_id] = position + 1
+                    progressed = True
+                    if len(selected) >= k:
+                        break
+            if not progressed:
+                break
+        selected.sort(key=lambda item: (item[0], item[5]), reverse=True)
+        return selected
+
+    def _fallback_candidates(self, doc_id: str, limit: int) -> List[tuple]:
+        results: List[tuple] = []
         for index, chunk in enumerate(self.chunks):
-            if chunk.get("doc_id") not in doc_ids:
+            if str(chunk.get("doc_id", "")) != doc_id:
                 continue
-            results.append(
-                SearchHit(
-                    chunk_id=int(chunk.get("chunk_id", 0) or 0),
-                    doc_id=str(chunk.get("doc_id", "")),
-                    name=str(chunk.get("name", "") or ""),
-                    format=str(chunk.get("format", "") or ""),
-                    source_type=str(chunk.get("source_type", "") or ""),
-                    source=str(chunk.get("source", "") or ""),
-                    stored_path=str(chunk.get("stored_path", "") or ""),
-                    content=str(chunk.get("content", "") or ""),
-                    page=chunk.get("page"),
-                    section=str(chunk.get("section", "") or ""),
-                    score=0.0,
-                    bm25_norm=0.0,
-                    cosine=0.0,
-                    coverage=0.0,
-                    bm25=0.0,
-                )
-            )
-            if len(results) >= k:
+            results.append((0.0, index, 0.0, 0.0, 0.0, 0.0, 0.0))
+            if len(results) >= limit:
                 break
         return results
+
+    def _make_hit(self, candidate: tuple) -> SearchHit:
+        combined, doc_index, bm25_norm, cosine, cov, bm25, _ = candidate
+        chunk = self.chunks[doc_index]
+        return SearchHit(
+            chunk_id=int(chunk.get("chunk_id", 0) or 0),
+            doc_id=str(chunk.get("doc_id", "")),
+            name=str(chunk.get("name", "") or ""),
+            format=str(chunk.get("format", "") or ""),
+            source_type=str(chunk.get("source_type", "") or ""),
+            source=str(chunk.get("source", "") or ""),
+            stored_path=str(chunk.get("stored_path", "") or ""),
+            content=str(chunk.get("content", "") or ""),
+            page=chunk.get("page"),
+            section=str(chunk.get("section", "") or ""),
+            score=float(combined),
+            bm25_norm=float(bm25_norm),
+            cosine=float(cosine),
+            coverage=float(cov),
+            bm25=float(bm25),
+        )
+
+    def _fallback_hits(
+        self, doc_ids: Optional[Iterable[str]], k: int
+    ) -> List[SearchHit]:
+        requested = self._requested_doc_ids(doc_ids)
+        if not requested:
+            return []
+        buckets = {
+            doc_id: self._fallback_candidates(doc_id, k) for doc_id in requested
+        }
+        selected: List[tuple] = []
+        positions = {doc_id: 0 for doc_id in requested}
+        while len(selected) < k:
+            progressed = False
+            for doc_id in requested:
+                bucket = buckets[doc_id]
+                position = positions[doc_id]
+                if position < len(bucket):
+                    selected.append(bucket[position])
+                    positions[doc_id] = position + 1
+                    progressed = True
+                    if len(selected) >= k:
+                        break
+            if not progressed:
+                break
+        return [self._make_hit(candidate) for candidate in selected]
